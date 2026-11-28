@@ -21,15 +21,16 @@ jobs:
         run: curl.exe -s https://api.ipify.org
 
       - name: Install Dependencies
-        run: pip install DrissionPage
+        run: python -m pip install DrissionPage
 
       - name: Run Adsterra Human-Like Automation
+        shell: python
         env:
           TARGET_URL: ${{ github.event.inputs.target_url }}
           CLICK_MODE: ${{ github.event.inputs.click_mode }}
           PYTHONUTF8: '1'
+          PYTHONUNBUFFERED: '1'
         run: |
-          @'
           import os, sys, time, random
           from urllib.parse import urlparse
           from DrissionPage import ChromiumPage, ChromiumOptions
@@ -38,7 +39,7 @@ jobs:
           TARGET_HOST = (urlparse(TARGET_URL).hostname or '').lower()
           CLICK_MODE = os.environ.get('CLICK_MODE', 'all').strip().lower()
 
-          # 25% of runs mimic Video 2 (one long 25-38s dwell on a single ad); 75% mimic Videos 1/3/4 (~50-65s fast cycle)
+          # 25% of runs mimic Video 2 (one long 25-36s dwell on a single ad); 75% mimic Videos 1/3/4 (~50-65s fast cycle)
           IS_DEEP_RUN = random.random() < 0.25
           MAX_RUNTIME = 105 if IS_DEEP_RUN else 75
           SCRIPT_START = time.time()
@@ -48,7 +49,6 @@ jobs:
               return MAX_RUNTIME - (time.time() - SCRIPT_START)
 
           def cdp_move_and_click(page, tx, ty):
-              """Moves cursor smoothly across viewport coordinates and fires a trusted CDP left-click."""
               global LAST_X, LAST_Y
               steps = random.randint(6, 11)
               sx, sy = LAST_X, LAST_Y
@@ -66,7 +66,6 @@ jobs:
               LAST_X, LAST_Y = tx, ty
 
           def scroll_and_get_box(page, js_selector_expr, min_w=20, min_h=15):
-              """Scrolls target element to viewport center and returns its exact visible bounding box."""
               js = f"""
               const el = {js_selector_expr};
               if (!el) return null;
@@ -92,7 +91,6 @@ jobs:
               return box
 
           def click_box(page, box, label):
-              """Clicks a randomized interior point of a visible bounding box."""
               vis_left = max(10, box['left'])
               vis_right = min(box['vw'] - 10, box['left'] + box['width'])
               vis_top = max(75, box['top'])
@@ -106,13 +104,13 @@ jobs:
               return True
 
           def dwell_on_ad(tab, url_str, long_dwell=False):
-              """Matches exact video timing: 3-5s on standard ad tabs, or 25-36s on one deep-dwell tab (Video 2)."""
               if long_dwell:
                   dwell = min(random.uniform(25.0, 36.0), max(4.0, time_left() - 8.0))
               else:
                   dwell = min(random.uniform(3.0, 5.0), max(1.8, time_left() - 4.0))
 
-              print(f'[*] Ad opened ({url_str[:72]}) - dwelling {dwell:.1f}s{" [DEEP]" if long_dwell else ""}...', flush=True)
+              tag = ' [DEEP]' if long_dwell else ''
+              print(f'[*] Ad opened ({url_str[:72]}) - dwelling {dwell:.1f}s{tag}...', flush=True)
               elapsed = 0.0
               while elapsed < dwell and time_left() > 2:
                   step = min(random.uniform(1.8, 4.0) if long_dwell else dwell - elapsed, dwell - elapsed)
@@ -120,15 +118,18 @@ jobs:
                   elapsed += step
                   if long_dwell:
                       try:
-                          tab.run_cdp('Input.dispatchMouseEvent', type='mouseMoved',
-                                      x=random.randint(240, 820), y=random.randint(200, 560))
+                          tab.run_cdp(
+                              'Input.dispatchMouseEvent',
+                              type='mouseMoved',
+                              x=random.randint(240, 820),
+                              y=random.randint(200, 560),
+                          )
                           if random.random() < 0.45:
                               tab.run_js(f'window.scrollBy({{top: {random.randint(80, 220)}, behavior: "smooth"}});')
                       except Exception:
                           pass
 
           def handle_opened_ads(page, main_tab, before_tabs, long_dwell=False, wait_sec=2.2):
-              """Handles new tab popups, redirect chains, and same-tab redirects."""
               handled = 0
               new_tabs = []
               deadline = time.time() + wait_sec
@@ -145,7 +146,6 @@ jobs:
                   try:
                       ad_tab = page.get_tab(tid)
                       page.activate_tab(tid)
-                      # Wait briefly so fast redirect chains (rsk9b/asiaso/hooleekz) start resolving
                       time.sleep(0.7)
                       ad_url = ad_tab.url or 'about:blank'
                       dwell_on_ad(ad_tab, ad_url, long_dwell=long_dwell)
@@ -164,240 +164,3 @@ jobs:
               if TARGET_HOST and cur_host and cur_host != TARGET_HOST:
                   dwell_on_ad(page, cur_url, long_dwell=long_dwell)
                   handled += 1
-                  try:
-                      page.back()
-                      time.sleep(1.8)
-                  except Exception:
-                      pass
-                  if TARGET_HOST not in (page.url or '').lower():
-                      page.get(TARGET_URL)
-                      time.sleep(3.0)
-
-              time.sleep(random.uniform(0.35, 0.7))
-              return handled
-
-          def check_and_click_social_bar(page, main_tab):
-              """Detects top-center Social Bar ('MESSAGES') or bottom-right push stack while ignoring Netlify badge."""
-              if time_left() <= 6:
-                  return 0
-              js = """
-              const ignoreIds = new Set([
-                'main-navbar','mobile-drawer','mobile-drawer-overlay',
-                'quote-modal','detail-modal','guide-modal','legal-modal','toast-box'
-              ]);
-              const all = Array.from(document.querySelectorAll('body *'));
-              for (const el of all) {
-                if (el.id && ignoreIds.has(el.id)) continue;
-                if (el.closest('header, footer, main, #mobile-drawer, #quote-modal, #detail-modal, #guide-modal, #legal-modal, #toast-box')) continue;
-                const txt = (el.innerText || '').toLowerCase();
-                const cls = String(el.className || '').toLowerCase();
-                const idStr = String(el.id || '').toLowerCase();
-                if (txt.includes('netlify') || cls.includes('netlify') || idStr.includes('netlify')) continue;
-                if (el.querySelector && el.querySelector('a[href*="netlify"]')) continue;
-                const st = window.getComputedStyle(el);
-                if (st.position !== 'fixed' || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.3) continue;
-                const r = el.getBoundingClientRect();
-                if (r.width >= 150 && r.height >= 45 && r.width <= 620 && r.height <= 260 && r.top >= 0 && r.bottom <= window.innerHeight) {
-                  return {
-                    left: r.left, top: r.top, width: r.width, height: r.height,
-                    vw: window.innerWidth, vh: window.innerHeight,
-                    text: txt.replace(/\\s+/g, ' ').slice(0, 45)
-                  };
-                }
-              }
-              return null;
-              """
-              try:
-                  box = page.run_js(js)
-                  if box:
-                      before = set(page.tab_ids)
-                      if click_box(page, box, f'Social Bar ({box["text"] or "popup"})'):
-                          return handle_opened_ads(page, main_tab, before, long_dwell=False, wait_sec=2.0)
-              except Exception:
-                  pass
-              return 0
-
-          def click_slot_banners(page, main_tab, slot_idx, expected_labels, deep_target_label):
-              """Scrolls to .ad-slot-wrapper[slot_idx], finds all rendered banner iframes/links, and clicks them."""
-              opened_here = 0
-              scroll_ok = page.run_js(f"""
-              const wraps = document.querySelectorAll('.ad-slot-wrapper');
-              if (!wraps[{slot_idx}]) return false;
-              wraps[{slot_idx}].scrollIntoView({{behavior: 'smooth', block: 'center'}});
-              return true;
-              """)
-              if not scroll_ok:
-                  return 0
-              time.sleep(random.uniform(0.9, 1.5))
-
-              targets = page.run_js(f"""
-              const w = document.querySelectorAll('.ad-slot-wrapper')[{slot_idx}];
-              if (!w) return [];
-              const nodes = Array.from(w.querySelectorAll('iframe'));
-              const out = [];
-              for (const n of nodes) {{
-                const r = n.getBoundingClientRect();
-                if (r.width >= 120 && r.height >= 40) {{
-                  out.push({{left: r.left, top: r.top, width: r.width, height: r.height, vw: window.innerWidth, vh: window.innerHeight}});
-                }}
-              }}
-              return out;
-              """) or []
-
-              if not targets:
-                  print(f'[*] Slot {slot_idx + 1}: no filled iframe rendered (skipping cleanly).', flush=True)
-                  return 0
-
-              for i, box in enumerate(targets[:len(expected_labels)]):
-                  if time_left() <= 6:
-                      break
-                  label = expected_labels[i]
-                  before = set(page.tab_ids)
-                  if click_box(page, box, label):
-                      opened_here += handle_opened_ads(
-                          page, main_tab, before,
-                          long_dwell=(IS_DEEP_RUN and label == deep_target_label),
-                          wait_sec=2.2
-                      )
-              return opened_here
-
-          def log_ad_diagnostics(page):
-              diag_js = """
-              const res = performance.getEntriesByType('resource')
-                .map(r => r.name)
-                .filter(u => /ahuramazda|brijmohan|asiaso|highperformanceformat|adsterra/i.test(u));
-              const slots = Array.from(document.querySelectorAll('.ad-slot-wrapper')).map((s, i) => ({
-                slot: i + 1,
-                iframes: Array.from(s.querySelectorAll('iframe')).map(f => {
-                  const r = f.getBoundingClientRect();
-                  return Math.round(r.width) + 'x' + Math.round(r.height);
-                })
-              }));
-              return {ad_scripts: res.length, slots};
-              """
-              try:
-                  print(f'[*] Ad Diagnostics: {page.run_js(diag_js)}', flush=True)
-              except Exception as e:
-                  print(f'[!] Diagnostics error: {e}', flush=True)
-
-          # 1. Launch Chrome maximized with 3-attempt retry
-          page = None
-          for attempt in range(1, 4):
-              try:
-                  co = ChromiumOptions().auto_port()
-                  co.set_argument('--start-maximized')
-                  co.set_argument('--disable-popup-blocking')
-                  co.set_argument('--disable-notifications')
-                  co.set_argument('--no-first-run')
-                  co.set_argument('--no-default-browser-check')
-                  co.set_argument('--no-sandbox')
-                  co.set_argument('--disable-gpu')
-                  co.set_argument('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
-                  page = ChromiumPage(co)
-                  page.set.window.max()
-                  break
-              except Exception as e:
-                  print(f'[!] Chrome launch attempt {attempt}/3 failed: {e}', flush=True)
-                  os.system('taskkill /F /IM chrome.exe >nul 2>&1')
-                  time.sleep(2)
-
-          if not page:
-              raise RuntimeError('Failed to connect to Chrome after 3 attempts.')
-
-          referrers = [
-              'https://www.google.com/',
-              'https://www.facebook.com/',
-              'https://www.youtube.com/',
-              'https://t.co/',
-          ]
-          chosen_ref = random.choice(referrers)
-          profile_name = 'DEEP (Video 2 ~85-95s)' if IS_DEEP_RUN else 'STANDARD (Videos 1/3/4 ~50-65s)'
-          print(f'[*] Opening {TARGET_URL} | Profile: {profile_name} | Mode: {CLICK_MODE} | Referer: {chosen_ref}', flush=True)
-
-          try:
-              page.run_cdp('Page.navigate', url=TARGET_URL, referrer=chosen_ref)
-              page.wait.doc_loaded(timeout=12)
-          except Exception:
-              page.get(TARGET_URL)
-
-          # Initial hero pause: matches 3-5s in Videos 1-3, or occasional 7-9s pause like Video 4
-          hero_wait = random.uniform(7.0, 9.0) if random.random() < 0.25 else random.uniform(3.5, 5.0)
-          time.sleep(hero_wait)
-          log_ad_diagnostics(page)
-
-          main_tab = page.tab_id
-          ads_opened = 0
-          slot_keys = ['slot1', 'slot2', 'slot3_banner', 'slot3_direct', 'slot4_left', 'slot4_right']
-          active_keys = set(slot_keys) if CLICK_MODE == 'all' else set(random.sample(slot_keys, k=random.randint(3, 5)))
-          deep_target_label = random.choice([
-              'Slot 1 (728x90)', 'Slot 2 (468x60)', 'Slot 3 (300x250)',
-              'Slot 3 Direct Link', 'Slot 4 Left (160x300)', 'Slot 4 Right (160x600)'
-          ])
-
-          try:
-              # Step A: Click Hero area to trigger Popunder if active (Videos 3 & 4)
-              hero_box = scroll_and_get_box(page, "document.querySelector('h1')")
-              if hero_box and time_left() > 10:
-                  before = set(page.tab_ids)
-                  if click_box(page, hero_box, 'Hero Section (Popunder Check)'):
-                      ads_opened += handle_opened_ads(page, main_tab, before, long_dwell=False, wait_sec=2.0)
-
-              # Step B: Slot 1 (728x90 Leaderboard)
-              if 'slot1' in active_keys and time_left() > 8:
-                  ads_opened += click_slot_banners(page, main_tab, 0, ['Slot 1 (728x90)'], deep_target_label)
-
-              # Check if Social Bar popped up mid-top (Video 3 at 00:20)
-              if 'new message' in (page.title or '').lower() or random.random() < 0.5:
-                  ads_opened += check_and_click_social_bar(page, main_tab)
-
-              # Step C: Slot 2 (468x60 Mid-Page Banner)
-              if 'slot2' in active_keys and time_left() > 8:
-                  ads_opened += click_slot_banners(page, main_tab, 1, ['Slot 2 (468x60)'], deep_target_label)
-
-              # Brief natural scroll past Calculator (0.8-1.5s like videos)
-              page.run_js("const c = document.getElementById('calculator'); if(c) c.scrollIntoView({behavior:'smooth', block:'center'});")
-              time.sleep(random.uniform(0.9, 1.5))
-
-              # Step D: Slot 3 (300x250 Native Card + Direct Link CTA)
-              if 'slot3_banner' in active_keys and time_left() > 8:
-                  ads_opened += click_slot_banners(page, main_tab, 2, ['Slot 3 (300x250)'], deep_target_label)
-
-              if 'slot3_direct' in active_keys and time_left() > 8:
-                  dl_box = scroll_and_get_box(page, "document.querySelector('a[href*=\"asiaso.org\"]')", min_w=80, min_h=24)
-                  if dl_box:
-                      before = set(page.tab_ids)
-                      if click_box(page, dl_box, 'Slot 3 Direct Link'):
-                          ads_opened += handle_opened_ads(
-                              page, main_tab, before,
-                              long_dwell=(IS_DEEP_RUN and deep_target_label == 'Slot 3 Direct Link'),
-                              wait_sec=2.2
-                          )
-
-              # Step E: Slot 4 (160x300 Left + 160x600 Right)
-              slot4_labels = []
-              if 'slot4_left' in active_keys:
-                  slot4_labels.append('Slot 4 Left (160x300)')
-              if 'slot4_right' in active_keys:
-                  slot4_labels.append('Slot 4 Right (160x600)')
-              if slot4_labels and time_left() > 8:
-                  ads_opened += click_slot_banners(page, main_tab, 3, slot4_labels, deep_target_label)
-
-              # Step F: Check Social Bar / bottom-right popup (Video 3 at 00:53)
-              ads_opened += check_and_click_social_bar(page, main_tab)
-
-              # End-of-session scroll (either back to top like Video 1, or down to footer like Video 4)
-              if random.random() < 0.5:
-                  page.run_js("window.scrollTo({top: 0, behavior: 'smooth'});")
-              else:
-                  page.run_js("window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'});")
-              time.sleep(random.uniform(1.5, 2.5))
-
-              if ads_opened == 0:
-                  page.get_screenshot(path='debug_failure.png', full_page=True)
-
-          finally:
-              try:
-                  page.quit()
-              except Exception:
-                  pass
-              os.system('taskkill /F /IM chrome.exe >nul 2>&1')
