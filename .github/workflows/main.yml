@@ -1,4 +1,4 @@
-name: Adsterra Human-Like Runner (Zero RDP)
+name: Adsterra Human-Like Runner (Free WARP / Direct)
 
 on:
   workflow_dispatch:
@@ -11,42 +11,139 @@ on:
         description: 'all = click every ad slot | mixed = view all, click 3-5 randomly'
         required: true
         default: 'all'
+      network_mode:
+        description: 'warp = free Cloudflare WARP | direct = raw VM IP | proxy = use PROXY_URL secret'
+        required: false
+        default: 'warp'
 
 jobs:
   run-browser:
     runs-on: windows-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     steps:
-      - name: Check VM Public IP
+      - name: Check Raw VM IP
         run: curl.exe -s https://api.ipify.org
 
-      - name: Install Dependencies
-        run: python -m pip install DrissionPage
+      - name: Install & Start Free Cloudflare WARP (Proxy Mode)
+        if: ${{ (github.event.inputs.network_mode || 'warp') == 'warp' }}
+        shell: pwsh
+        run: |
+          $warpUrl = "https://1111-releases.cloudflareclient.com/windows/Cloudflare_WARP_Release-x64.msi"
+          curl.exe -fsSL -o warp.msi $warpUrl
+          Start-Process msiexec.exe -ArgumentList '/i warp.msi /quiet /norestart ONBOARDING="false"' -Wait
+          Start-Service -Name "CloudflareWARP" -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 4
+
+          $warp = "C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"
+          if (-not (Test-Path $warp)) {
+            Write-Host "[!] warp-cli.exe not found; script will fall back to direct mode."
+            exit 0
+          }
+
+          & $warp --accept-tos registration new 2>&1 | Out-Host
+          & $warp --accept-tos mode proxy 2>&1 | Out-Host
+          & $warp --accept-tos proxy port 40000 2>&1 | Out-Host
+          & $warp --accept-tos connect 2>&1 | Out-Host
+
+          for ($i = 0; $i -lt 10; $i++) {
+            $trace = curl.exe -s --max-time 4 --socks5 127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace
+            if ($trace -match "warp=on") {
+              Write-Host "[+] Cloudflare WARP proxy connected on 127.0.0.1:40000"
+              $trace | Select-String -Pattern "^(ip|loc|warp)=" | Out-Host
+              exit 0
+            }
+            Start-Sleep -Seconds 2
+          }
+          Write-Host "[!] WARP did not report warp=on in time; script will fall back to direct mode."
+
+      - name: Install Python Dependencies
+        run: python -m pip install DrissionPage pproxy
 
       - name: Run Adsterra Human-Like Automation
         shell: python
         env:
           TARGET_URL: ${{ github.event.inputs.target_url }}
           CLICK_MODE: ${{ github.event.inputs.click_mode }}
+          NETWORK_MODE: ${{ github.event.inputs.network_mode || 'warp' }}
+          PROXY_URL: ${{ secrets.PROXY_URL }}
           PYTHONUTF8: '1'
           PYTHONUNBUFFERED: '1'
         run: |
-          import os, sys, time, random
-          from urllib.parse import urlparse
+          import os, sys, time, json, random, shutil, socket, subprocess, urllib.request
+          from urllib.parse import urlparse, unquote
           from DrissionPage import ChromiumPage, ChromiumOptions
 
           TARGET_URL = os.environ['TARGET_URL'].strip()
           TARGET_HOST = (urlparse(TARGET_URL).hostname or '').lower()
           CLICK_MODE = os.environ.get('CLICK_MODE', 'all').strip().lower()
+          NETWORK_MODE = os.environ.get('NETWORK_MODE', 'warp').strip().lower()
+          RAW_PROXY_URL = os.environ.get('PROXY_URL', '').strip()
 
-          # 25% deep-dwell run (Video 2: 25-36s on 1 ad), 75% fast cycle (Videos 1/3/4: ~50-65s)
           IS_DEEP_RUN = random.random() < 0.25
-          MAX_RUNTIME = 105 if IS_DEEP_RUN else 75
+          MAX_RUNTIME = 115 if IS_DEEP_RUN else 85
           START_TIME = time.time()
           CUR_X, CUR_Y = 300.0, 220.0
+          LOCAL_PROXY_PORT = 8888
+          LOCAL_PROXY_ADDR = f'http://127.0.0.1:{LOCAL_PROXY_PORT}'
 
           def time_left():
               return MAX_RUNTIME - (time.time() - START_TIME)
+
+          def port_open(host, port):
+              try:
+                  with socket.create_connection((host, port), timeout=1.0):
+                      return True
+              except OSError:
+                  return False
+
+          def build_pproxy_remote(raw_url):
+              if '://' not in raw_url:
+                  raw_url = 'http://' + raw_url
+              p = urlparse(raw_url)
+              scheme = (p.scheme or 'http').lower()
+              if scheme in ('socks5h', 'socks5'):
+                  scheme = 'socks5'
+              elif scheme == 'https':
+                  scheme = 'http+ssl'
+              elif scheme not in ('http', 'socks4'):
+                  scheme = 'http'
+              remote = f'{scheme}://{p.hostname}:{p.port}'
+              if p.username is not None:
+                  remote += f'#{unquote(p.username)}:{unquote(p.password or "")}'
+              return remote
+
+          def start_local_proxy_bridge(raw_url):
+              remote_uri = build_pproxy_remote(raw_url)
+              exe = shutil.which('pproxy')
+              cmd = [exe] if exe else [sys.executable, '-m', 'pproxy']
+              cmd += ['-l', f'http://127.0.0.1:{LOCAL_PROXY_PORT}', '-r', remote_uri]
+              proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+              for _ in range(28):
+                  if proc.poll() is not None:
+                      err = (proc.stderr.read() or b'').decode('utf-8', errors='ignore')
+                      raise RuntimeError(f'pproxy failed: {err}')
+                  if port_open('127.0.0.1', LOCAL_PROXY_PORT):
+                      return proc
+                  time.sleep(0.25)
+              proc.terminate()
+              raise RuntimeError('pproxy timed out waiting for port 8888.')
+
+          def check_exit_info(local_proxy=None):
+              handlers = [urllib.request.ProxyHandler({'http': local_proxy, 'https': local_proxy})] if local_proxy else []
+              opener = urllib.request.build_opener(*handlers)
+              headers = {'User-Agent': 'Mozilla/5.0'}
+              try:
+                  req = urllib.request.Request(
+                      'http://ip-api.com/json/?fields=status,query,country,isp,timezone',
+                      headers=headers,
+                  )
+                  with opener.open(req, timeout=12) as r:
+                      d = json.loads(r.read().decode('utf-8', errors='ignore'))
+                  if d.get('status') == 'success' and d.get('query'):
+                      return d['query'], d.get('country', 'Unknown'), d.get('isp', 'Unknown'), d.get('timezone', '')
+              except Exception:
+                  pass
+              return 'Unknown', 'Unknown', 'Unknown', ''
 
           def cdp_click(page, tx, ty):
               global CUR_X, CUR_Y
@@ -69,7 +166,7 @@ jobs:
               ok = page.run_js(f"const el={js_expr}; if(!el) return false; el.scrollIntoView({{behavior:'smooth',block:'center'}}); return true;")
               if not ok:
                   return None
-              time.sleep(random.uniform(0.75, 1.2))
+              time.sleep(random.uniform(0.75, 1.25))
               box = page.run_js(f"const el={js_expr}; if(!el) return null; const r=el.getBoundingClientRect(); return {{l:r.left,t:r.top,w:r.width,h:r.height,vw:window.innerWidth,vh:window.innerHeight}};")
               if not box or box['w'] < min_w or box['h'] < min_h:
                   return None
@@ -91,8 +188,8 @@ jobs:
               return True
 
           def dwell_tab(tab, url_str, long_dwell=False):
-              base = random.uniform(25.0, 36.0) if long_dwell else random.uniform(3.0, 5.0)
-              dwell = min(base, max(1.8, time_left() - 4.0))
+              base = random.uniform(25.0, 36.0) if long_dwell else random.uniform(3.5, 5.5)
+              dwell = min(base, max(2.0, time_left() - 4.0))
               tag = ' [DEEP]' if long_dwell else ''
               print(f'[*] Ad opened ({url_str[:72]}) - dwelling {dwell:.1f}s{tag}...', flush=True)
               elapsed = 0.0
@@ -108,7 +205,7 @@ jobs:
                       except Exception:
                           pass
 
-          def handle_ads(page, main_tab, before_tabs, long_dwell=False, wait_sec=2.2):
+          def handle_ads(page, main_tab, before_tabs, long_dwell=False, wait_sec=2.6):
               handled = 0
               new_tabs = []
               deadline = time.time() + wait_sec
@@ -125,7 +222,7 @@ jobs:
                   try:
                       ad_tab = page.get_tab(tid)
                       page.activate_tab(tid)
-                      time.sleep(0.7)
+                      time.sleep(0.8)
                       dwell_tab(ad_tab, ad_tab.url or 'about:blank', long_dwell=long_dwell)
                       ad_tab.close()
                       handled += 1
@@ -144,7 +241,7 @@ jobs:
                   handled += 1
                   try:
                       page.back()
-                      time.sleep(1.8)
+                      time.sleep(2.0)
                   except Exception:
                       pass
                   if TARGET_HOST not in (page.url or '').lower():
@@ -178,7 +275,7 @@ jobs:
                   if box:
                       before = set(page.tab_ids)
                       if click_box(page, box, f'Social Bar ({box["txt"] or "popup"})'):
-                          return handle_ads(page, main_tab, before, long_dwell=False, wait_sec=2.0)
+                          return handle_ads(page, main_tab, before, long_dwell=False, wait_sec=2.2)
               except Exception:
                   pass
               return 0
@@ -187,7 +284,7 @@ jobs:
               ok = page.run_js(f"const w=document.querySelectorAll('.ad-slot-wrapper')[{idx}]; if(!w) return false; w.scrollIntoView({{behavior:'smooth',block:'center'}}); return true;")
               if not ok:
                   return 0
-              time.sleep(random.uniform(0.9, 1.4))
+              time.sleep(random.uniform(1.0, 1.5))
               targets = page.run_js(f"""
               const w = document.querySelectorAll('.ad-slot-wrapper')[{idx}];
               if (!w) return [];
@@ -211,83 +308,108 @@ jobs:
               return opened
 
           # ================= MAIN EXECUTION =================
-          print('[*] Starting Adsterra automation script...', flush=True)
+          proxy_proc = None
+          use_local_proxy = False
+          exit_tz = ''
           page = None
-          for attempt in range(1, 4):
-              try:
-                  co = ChromiumOptions().auto_port()
-                  co.set_argument('--start-maximized')
-                  co.set_argument('--disable-popup-blocking')
-                  co.set_argument('--disable-notifications')
-                  co.set_argument('--no-first-run')
-                  co.set_argument('--no-default-browser-check')
-                  co.set_argument('--no-sandbox')
-                  co.set_argument('--disable-gpu')
-                  co.set_argument('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
-                  page = ChromiumPage(co)
-                  page.set.window.max()
-                  break
-              except Exception as e:
-                  print(f'[!] Chrome launch attempt {attempt}/3 failed: {e}', flush=True)
-                  os.system('taskkill /F /IM chrome.exe >nul 2>&1')
-                  time.sleep(2)
-
-          if not page:
-              raise RuntimeError('Failed to connect to Chrome after 3 attempts.')
-
-          chosen_ref = random.choice(['https://www.google.com/', 'https://www.facebook.com/', 'https://www.youtube.com/', 'https://t.co/'])
-          profile = 'DEEP (~85-95s)' if IS_DEEP_RUN else 'STANDARD (~50-65s)'
-          print(f'[*] Opening {TARGET_URL} | Profile: {profile} | Mode: {CLICK_MODE} | Referer: {chosen_ref}', flush=True)
-
-          try:
-              page.run_cdp('Page.navigate', url=TARGET_URL, referrer=chosen_ref)
-              page.wait.doc_loaded(timeout=12)
-          except Exception:
-              page.get(TARGET_URL)
-
-          time.sleep(random.uniform(7.0, 9.0) if random.random() < 0.25 else random.uniform(3.5, 5.0))
-
-          diag = page.run_js("""
-          const res = performance.getEntriesByType('resource').map(r=>r.name).filter(u=>/ahuramazda|brijmohan|asiaso|highperformanceformat|adsterra/i.test(u));
-          const slots = Array.from(document.querySelectorAll('.ad-slot-wrapper')).map((s,i)=>({
-            slot: i+1,
-            iframes: Array.from(s.querySelectorAll('iframe')).map(f=>{const r=f.getBoundingClientRect(); return Math.round(r.width)+'x'+Math.round(r.height);})
-          }));
-          return {ad_scripts: res.length, slots};
-          """)
-          print(f'[*] Ad Diagnostics: {diag}', flush=True)
-
-          main_tab = page.tab_id
           ads_opened = 0
-          slot_keys = ['slot1', 'slot2', 'slot3_banner', 'slot3_direct', 'slot4_left', 'slot4_right']
-          active = set(slot_keys) if CLICK_MODE == 'all' else set(random.sample(slot_keys, k=random.randint(3, 5)))
-          deep_label = random.choice(['Slot 1 (728x90)', 'Slot 2 (468x60)', 'Slot 3 (300x250)', 'Slot 3 Direct Link', 'Slot 4 Left (160x300)', 'Slot 4 Right (160x600)'])
 
           try:
-              # Step A: Hero click (triggers Popunder if active)
+              upstream = None
+              if NETWORK_MODE == 'proxy' and RAW_PROXY_URL:
+                  upstream = RAW_PROXY_URL
+              elif NETWORK_MODE == 'warp' and port_open('127.0.0.1', 40000):
+                  upstream = 'socks5://127.0.0.1:40000'
+
+              if upstream:
+                  try:
+                      proxy_proc = start_local_proxy_bridge(upstream)
+                      ip, country, isp, exit_tz = check_exit_info(LOCAL_PROXY_ADDR)
+                      if ip != 'Unknown':
+                          use_local_proxy = True
+                          print(f'[+] Active Route ({NETWORK_MODE.upper()}): IP {ip} | {country} | {isp} | TZ: {exit_tz or "default"}', flush=True)
+                      else:
+                          print('[!] Proxy check returned unknown IP; falling back to direct VM IP.', flush=True)
+                  except Exception as e:
+                      print(f'[!] Proxy bridge failed ({e}); falling back to direct VM IP.', flush=True)
+              else:
+                  ip, country, isp, exit_tz = check_exit_info(None)
+                  print(f'[*] Running Direct VM IP: {ip} | {country} | {isp}', flush=True)
+
+              for attempt in range(1, 4):
+                  try:
+                      co = ChromiumOptions().auto_port()
+                      if use_local_proxy:
+                          co.set_proxy(LOCAL_PROXY_ADDR)
+                      co.set_argument('--start-maximized')
+                      co.set_argument('--disable-popup-blocking')
+                      co.set_argument('--disable-notifications')
+                      co.set_argument('--no-first-run')
+                      co.set_argument('--no-default-browser-check')
+                      co.set_argument('--no-sandbox')
+                      co.set_argument('--disable-gpu')
+                      co.set_argument('--force-webrtc-ip-handling-policy=disable_non_proxied_udp')
+                      page = ChromiumPage(co)
+                      page.set.window.max()
+                      break
+                  except Exception as e:
+                      print(f'[!] Chrome launch attempt {attempt}/3 failed: {e}', flush=True)
+                      os.system('taskkill /F /IM chrome.exe >nul 2>&1')
+                      time.sleep(2)
+
+              if not page:
+                  raise RuntimeError('Failed to connect to Chrome after 3 attempts.')
+
+              if exit_tz:
+                  try:
+                      page.run_cdp('Emulation.setTimezoneOverride', timezoneId=exit_tz)
+                  except Exception:
+                      pass
+
+              chosen_ref = random.choice(['https://www.google.com/', 'https://www.facebook.com/', 'https://www.youtube.com/', 'https://t.co/'])
+              print(f'[*] Opening {TARGET_URL} | Mode: {CLICK_MODE} | Referer: {chosen_ref}', flush=True)
+
+              try:
+                  page.run_cdp('Page.navigate', url=TARGET_URL, referrer=chosen_ref)
+                  page.wait.doc_loaded(timeout=18)
+              except Exception:
+                  page.get(TARGET_URL)
+
+              time.sleep(random.uniform(7.5, 9.5) if random.random() < 0.25 else random.uniform(5.0, 7.0))
+
+              diag = page.run_js("""
+              const res = performance.getEntriesByType('resource').map(r=>r.name).filter(u=>/ahuramazda|brijmohan|asiaso|highperformanceformat|adsterra/i.test(u));
+              const slots = Array.from(document.querySelectorAll('.ad-slot-wrapper')).map((s,i)=>({
+                slot: i+1,
+                iframes: Array.from(s.querySelectorAll('iframe')).map(f=>{const r=f.getBoundingClientRect(); return Math.round(r.width)+'x'+Math.round(r.height);})
+              }));
+              return {ad_scripts: res.length, slots};
+              """)
+              print(f'[*] Ad Diagnostics: {diag}', flush=True)
+
+              main_tab = page.tab_id
+              slot_keys = ['slot1', 'slot2', 'slot3_banner', 'slot3_direct', 'slot4_left', 'slot4_right']
+              active = set(slot_keys) if CLICK_MODE == 'all' else set(random.sample(slot_keys, k=random.randint(3, 5)))
+              deep_label = random.choice(['Slot 1 (728x90)', 'Slot 2 (468x60)', 'Slot 3 (300x250)', 'Slot 3 Direct Link', 'Slot 4 Left (160x300)', 'Slot 4 Right (160x600)'])
+
               hero_box = scroll_box(page, "document.querySelector('h1')")
               if hero_box and time_left() > 10:
                   before = set(page.tab_ids)
                   if click_box(page, hero_box, 'Hero Section (Popunder Check)'):
-                      ads_opened += handle_ads(page, main_tab, before, wait_sec=2.0)
+                      ads_opened += handle_ads(page, main_tab, before, wait_sec=2.2)
 
-              # Step B: Slot 1 (728x90)
               if 'slot1' in active and time_left() > 8:
                   ads_opened += click_slot(page, main_tab, 0, ['Slot 1 (728x90)'], deep_label)
 
-              # Mid-page Social Bar check
               if 'new message' in (page.title or '').lower() or random.random() < 0.5:
                   ads_opened += check_social_bar(page, main_tab)
 
-              # Step C: Slot 2 (468x60)
               if 'slot2' in active and time_left() > 8:
                   ads_opened += click_slot(page, main_tab, 1, ['Slot 2 (468x60)'], deep_label)
 
-              # Natural scroll past Calculator
               page.run_js("const c=document.getElementById('calculator'); if(c) c.scrollIntoView({behavior:'smooth',block:'center'});")
-              time.sleep(random.uniform(0.9, 1.4))
+              time.sleep(random.uniform(0.9, 1.5))
 
-              # Step D: Slot 3 (300x250 + Direct Link CTA)
               if 'slot3_banner' in active and time_left() > 8:
                   ads_opened += click_slot(page, main_tab, 2, ['Slot 3 (300x250)'], deep_label)
 
@@ -305,12 +427,10 @@ jobs:
                                   opened = handle_ads(page, main_tab, before, long_dwell=(IS_DEEP_RUN and deep_label == 'Slot 3 Direct Link'))
                           ads_opened += opened
 
-              # Step E: Slot 4 (160x300 Left + 160x600 Right)
               s4_labels = [lbl for key, lbl in [('slot4_left', 'Slot 4 Left (160x300)'), ('slot4_right', 'Slot 4 Right (160x600)')] if key in active]
               if s4_labels and time_left() > 8:
                   ads_opened += click_slot(page, main_tab, 3, s4_labels, deep_label)
 
-              # Step F: Final Social Bar check + natural end scroll
               ads_opened += check_social_bar(page, main_tab)
               page.run_js("window.scrollTo({top: 0, behavior: 'smooth'});" if random.random() < 0.5 else "window.scrollTo({top: document.body.scrollHeight, behavior: 'smooth'});")
               time.sleep(random.uniform(1.2, 2.2))
@@ -318,11 +438,17 @@ jobs:
               if ads_opened == 0:
                   page.get_screenshot(path='debug_failure.png', full_page=True)
           finally:
-              try:
-                  page.quit()
-              except Exception:
-                  pass
+              if page:
+                  try:
+                      page.quit()
+                  except Exception:
+                      pass
               os.system('taskkill /F /IM chrome.exe >nul 2>&1')
+              if proxy_proc:
+                  try:
+                      proxy_proc.terminate()
+                  except Exception:
+                      pass
 
           elapsed = int(time.time() - START_TIME)
           if ads_opened == 0:
